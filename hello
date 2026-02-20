@@ -1,0 +1,1686 @@
+-- Advanced Roblox Instance Explorer
+-- Features: Full instance tree, property editing, function inspection, script viewing, bookmarks
+-- Created as a more powerful alternative to basic Dex
+
+local Explorer = {}
+Explorer.__index = Explorer
+
+-- Services
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+local CoreGui = game:GetService("CoreGui")
+local RunService = game:GetService("RunService")
+local Selection = game:GetService("Selection")
+
+-- Constants
+local LOCAL_PLAYER = Players.LocalPlayer
+local MOUSE = LOCAL_PLAYER:GetMouse()
+local DEFAULT_COLORS = {
+    Background = Color3.fromRGB(30, 30, 35),
+    Secondary = Color3.fromRGB(45, 45, 50),
+    Tertiary = Color3.fromRGB(60, 60, 65),
+    Text = Color3.fromRGB(240, 240, 240),
+    TextDim = Color3.fromRGB(180, 180, 180),
+    Accent = Color3.fromRGB(0, 160, 255),
+    Error = Color3.fromRGB(255, 80, 80),
+    Success = Color3.fromRGB(80, 255, 80),
+    Warning = Color3.fromRGB(255, 200, 80)
+}
+
+-- Utility Functions
+local function randomString()
+    local length = math.random(8, 16)
+    local array = {}
+    for i = 1, length do
+        array[i] = string.char(math.random(97, 122))
+    end
+    return table.concat(array)
+end
+
+local function formatValue(value)
+    local t = type(value)
+    if t == "string" then
+        return string.format('"%s"', tostring(value):sub(1, 50))
+    elseif t == "number" then
+        return tostring(value)
+    elseif t == "boolean" then
+        return tostring(value)
+    elseif t == "table" then
+        return "table: " .. tostring(value):sub(-8)
+    elseif t == "function" then
+        return "function: " .. (getfenv(value).script and getfenv(value).script.Name or "?")
+    elseif t == "userdata" then
+        if typeof then
+            return typeof(value) .. ": " .. tostring(value):sub(-8)
+        end
+        return "userdata: " .. tostring(value):sub(-8)
+    elseif t == "nil" then
+        return "nil"
+    else
+        return tostring(value)
+    end
+end
+
+local function getHierarchy(obj)
+    local parts = {}
+    local current = obj
+    while current and current ~= game do
+        table.insert(parts, 1, current.Name)
+        current = current.Parent
+    end
+    if current == game then
+        table.insert(parts, 1, "game")
+    end
+    return table.concat(parts, ".")
+end
+
+local function getInstanceFromPath(path)
+    local success, result = pcall(function()
+        return loadstring("return " .. path)()
+    end)
+    return success and result or nil
+end
+
+-- Main Explorer Class
+function Explorer.new()
+    local self = setmetatable({}, Explorer)
+    
+    -- State
+    self.Visible = false
+    self.CurrentInstance = game
+    self.SelectedInstance = nil
+    self.History = {}
+    self.HistoryIndex = -1
+    self.Bookmarks = {}
+    self.FilterText = ""
+    self.FilterMode = "Name" -- Name, Class, Property
+    self.ViewMode = "Tree" -- Tree, Flat
+    self.SortMode = "Name" -- Name, Class, Path
+    self.ExpandedNodes = {}
+    self.PropertyFilter = ""
+    self.Watching = {}
+    self.Dragging = false
+    self.DragStart = nil
+    self.StartPos = nil
+    
+    -- Initialize GUI
+    self:CreateGUI()
+    
+    return self
+end
+
+-- GUI Creation
+function Explorer:CreateGUI()
+    -- Main Frame
+    self.Main = Instance.new("Frame")
+    self.Main.Name = randomString()
+    self.Main.Size = UDim2.new(0, 800, 0, 600)
+    self.Main.Position = UDim2.new(0.5, -400, 0.5, -300)
+    self.Main.BackgroundColor3 = DEFAULT_COLORS.Background
+    self.Main.BorderSizePixel = 0
+    self.Main.Visible = false
+    self.Main.ZIndex = 100
+    self.Main.Active = true
+    self.Main.ClipsDescendants = true
+    
+    -- Make draggable
+    self.Main.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            self.Dragging = true
+            self.DragStart = input.Position
+            self.StartPos = self.Main.Position
+        end
+    end)
+    
+    self.Main.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement and self.Dragging then
+            local delta = input.Position - self.DragStart
+            self.Main.Position = UDim2.new(
+                self.StartPos.X.Scale,
+                self.StartPos.X.Offset + delta.X,
+                self.StartPos.Y.Scale,
+                self.StartPos.Y.Offset + delta.Y
+            )
+        end
+    end)
+    
+    UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            self.Dragging = false
+        end
+    end)
+    
+    -- Title Bar
+    local titleBar = Instance.new("Frame")
+    titleBar.Name = "TitleBar"
+    titleBar.Size = UDim2.new(1, 0, 0, 30)
+    titleBar.BackgroundColor3 = DEFAULT_COLORS.Secondary
+    titleBar.BorderSizePixel = 0
+    titleBar.Parent = self.Main
+    titleBar.ZIndex = 101
+    
+    local title = Instance.new("TextLabel")
+    title.Name = "Title"
+    title.Size = UDim2.new(1, -100, 1, 0)
+    title.Position = UDim2.new(0, 10, 0, 0)
+    title.BackgroundTransparency = 1
+    title.Font = Enum.Font.SourceSansBold
+    title.TextSize = 18
+    title.TextColor3 = DEFAULT_COLORS.Text
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Text = "Advanced Instance Explorer"
+    title.Parent = titleBar
+    title.ZIndex = 102
+    
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Name = "Close"
+    closeBtn.Size = UDim2.new(0, 30, 0, 30)
+    closeBtn.Position = UDim2.new(1, -30, 0, 0)
+    closeBtn.BackgroundColor3 = DEFAULT_COLORS.Error
+    closeBtn.Text = "X"
+    closeBtn.TextColor3 = DEFAULT_COLORS.Text
+    closeBtn.Font = Enum.Font.SourceSansBold
+    closeBtn.TextSize = 18
+    closeBtn.Parent = titleBar
+    closeBtn.ZIndex = 102
+    
+    closeBtn.MouseButton1Click:Connect(function()
+        self:Hide()
+    end)
+    
+    -- Toolbar
+    self:CreateToolbar()
+    
+    -- Main Content Split
+    local leftPanel = Instance.new("Frame")
+    leftPanel.Name = "LeftPanel"
+    leftPanel.Size = UDim2.new(0.5, -5, 1, -70)
+    leftPanel.Position = UDim2.new(0, 0, 0, 70)
+    leftPanel.BackgroundColor3 = DEFAULT_COLORS.Secondary
+    leftPanel.BorderSizePixel = 0
+    leftPanel.Parent = self.Main
+    leftPanel.ZIndex = 101
+    
+    local splitter = Instance.new("Frame")
+    splitter.Name = "Splitter"
+    splitter.Size = UDim2.new(0, 10, 1, -70)
+    splitter.Position = UDim2.new(0.5, -5, 0, 70)
+    splitter.BackgroundColor3 = DEFAULT_COLORS.Background
+    splitter.BorderSizePixel = 0
+    splitter.Parent = self.Main
+    splitter.ZIndex = 101
+    
+    local rightPanel = Instance.new("Frame")
+    rightPanel.Name = "RightPanel"
+    rightPanel.Size = UDim2.new(0.5, -5, 1, -70)
+    rightPanel.Position = UDim2.new(0.5, 5, 0, 70)
+    rightPanel.BackgroundColor3 = DEFAULT_COLORS.Secondary
+    rightPanel.BorderSizePixel = 0
+    rightPanel.Parent = self.Main
+    rightPanel.ZIndex = 101
+    
+    -- Instance Tree
+    self:CreateInstanceTree(leftPanel)
+    
+    -- Properties Panel
+    self:CreatePropertiesPanel(rightPanel)
+    
+    -- Status Bar
+    self:CreateStatusBar()
+    
+    -- Context Menu
+    self:CreateContextMenu()
+end
+
+function Explorer:CreateToolbar()
+    local toolbar = Instance.new("Frame")
+    toolbar.Name = "Toolbar"
+    toolbar.Size = UDim2.new(1, 0, 0, 40)
+    toolbar.Position = UDim2.new(0, 0, 0, 30)
+    toolbar.BackgroundColor3 = DEFAULT_COLORS.Background
+    toolbar.BorderSizePixel = 0
+    toolbar.Parent = self.Main
+    toolbar.ZIndex = 101
+    
+    local function createButton(name, text, pos, callback)
+        local btn = Instance.new("TextButton")
+        btn.Name = name
+        btn.Size = UDim2.new(0, 80, 0, 30)
+        btn.Position = UDim2.new(0, pos, 0, 5)
+        btn.BackgroundColor3 = DEFAULT_COLORS.Tertiary
+        btn.Text = text
+        btn.TextColor3 = DEFAULT_COLORS.Text
+        btn.Font = Enum.Font.SourceSans
+        btn.TextSize = 14
+        btn.Parent = toolbar
+        btn.ZIndex = 102
+        
+        btn.MouseButton1Click:Connect(callback)
+        
+        btn.MouseEnter:Connect(function()
+            btn.BackgroundColor3 = DEFAULT_COLORS.Tertiary:lerp(DEFAULT_COLORS.Accent, 0.2)
+        end)
+        
+        btn.MouseLeave:Connect(function()
+            btn.BackgroundColor3 = DEFAULT_COLORS.Tertiary
+        end)
+        
+        return btn
+    end
+    
+    createButton("Refresh", "⟲", 10, function()
+        self:RefreshTree()
+    end)
+    
+    createButton("Back", "←", 100, function()
+        self:GoBack()
+    end)
+    
+    createButton("Forward", "→", 190, function()
+        self:GoForward()
+    end)
+    
+    createButton("Up", "↑", 280, function()
+        if self.CurrentInstance and self.CurrentInstance.Parent then
+            self:NavigateTo(self.CurrentInstance.Parent)
+        end
+    end)
+    
+    createButton("Bookmark", "★", 370, function()
+        if self.CurrentInstance then
+            self:ToggleBookmark(self.CurrentInstance)
+        end
+    end)
+    
+    createButton("Find", "🔍", 460, function()
+        self:ShowFindDialog()
+    end)
+    
+    createButton("Settings", "⚙", 550, function()
+        self:ShowSettings()
+    end)
+    
+    -- Search Box
+    local searchBg = Instance.new("Frame")
+    searchBg.Name = "SearchBg"
+    searchBg.Size = UDim2.new(0, 150, 0, 30)
+    searchBg.Position = UDim2.new(1, -160, 0, 5)
+    searchBg.BackgroundColor3 = DEFAULT_COLORS.Tertiary
+    searchBg.BorderSizePixel = 0
+    searchBg.Parent = toolbar
+    searchBg.ZIndex = 102
+    
+    local searchBox = Instance.new("TextBox")
+    searchBox.Name = "SearchBox"
+    searchBox.Size = UDim2.new(1, -10, 1, -10)
+    searchBox.Position = UDim2.new(0, 5, 0, 5)
+    searchBox.BackgroundTransparency = 1
+    searchBox.Font = Enum.Font.SourceSans
+    searchBox.TextSize = 14
+    searchBox.TextColor3 = DEFAULT_COLORS.Text
+    searchBox.PlaceholderColor3 = DEFAULT_COLORS.TextDim
+    searchBox.PlaceholderText = "Filter..."
+    searchBox.ClearTextOnFocus = false
+    searchBox.Parent = searchBg
+    searchBox.ZIndex = 103
+    
+    searchBox.FocusLost:Connect(function()
+        self.FilterText = searchBox.Text
+        self:RefreshTree()
+    end)
+    
+    self.SearchBox = searchBox
+end
+
+function Explorer:CreateInstanceTree(parent)
+    -- Tree Header
+    local header = Instance.new("Frame")
+    header.Name = "TreeHeader"
+    header.Size = UDim2.new(1, 0, 0, 30)
+    header.BackgroundColor3 = DEFAULT_COLORS.Tertiary
+    header.BorderSizePixel = 0
+    header.Parent = parent
+    header.ZIndex = 102
+    
+    local headerText = Instance.new("TextLabel")
+    headerText.Name = "HeaderText"
+    headerText.Size = UDim2.new(1, -10, 1, 0)
+    headerText.Position = UDim2.new(0, 10, 0, 0)
+    headerText.BackgroundTransparency = 1
+    headerText.Font = Enum.Font.SourceSansBold
+    headerText.TextSize = 16
+    headerText.TextColor3 = DEFAULT_COLORS.Text
+    headerText.TextXAlignment = Enum.TextXAlignment.Left
+    headerText.Text = "Instance Tree"
+    headerText.Parent = header
+    headerText.ZIndex = 103
+    
+    -- Tree Container (ScrollingFrame)
+    local container = Instance.new("ScrollingFrame")
+    container.Name = "TreeContainer"
+    container.Size = UDim2.new(1, 0, 1, -30)
+    container.Position = UDim2.new(0, 0, 0, 30)
+    container.BackgroundColor3 = DEFAULT_COLORS.Secondary
+    container.BorderSizePixel = 0
+    container.ScrollBarThickness = 8
+    container.ScrollBarImageColor3 = DEFAULT_COLORS.Tertiary
+    container.CanvasSize = UDim2.new(0, 0, 0, 0)
+    container.Parent = parent
+    container.ZIndex = 102
+    
+    self.TreeContainer = container
+end
+
+function Explorer:CreatePropertiesPanel(parent)
+    -- Properties Header
+    local header = Instance.new("Frame")
+    header.Name = "PropertiesHeader"
+    header.Size = UDim2.new(1, 0, 0, 30)
+    header.BackgroundColor3 = DEFAULT_COLORS.Tertiary
+    header.BorderSizePixel = 0
+    header.Parent = parent
+    header.ZIndex = 102
+    
+    local headerText = Instance.new("TextLabel")
+    headerText.Name = "HeaderText"
+    headerText.Size = UDim2.new(0.5, -10, 1, 0)
+    headerText.Position = UDim2.new(0, 10, 0, 0)
+    headerText.BackgroundTransparency = 1
+    headerText.Font = Enum.Font.SourceSansBold
+    headerText.TextSize = 16
+    headerText.TextColor3 = DEFAULT_COLORS.Text
+    headerText.TextXAlignment = Enum.TextXAlignment.Left
+    headerText.Text = "Properties"
+    headerText.Parent = header
+    headerText.ZIndex = 103
+    
+    -- Property Filter
+    local filterBg = Instance.new("Frame")
+    filterBg.Name = "FilterBg"
+    filterBg.Size = UDim2.new(0.5, -20, 0, 24)
+    filterBg.Position = UDim2.new(0.5, 10, 0, 3)
+    filterBg.BackgroundColor3 = DEFAULT_COLORS.Secondary
+    filterBg.BorderSizePixel = 0
+    filterBg.Parent = header
+    filterBg.ZIndex = 103
+    
+    local filterBox = Instance.new("TextBox")
+    filterBox.Name = "PropertyFilter"
+    filterBox.Size = UDim2.new(1, -8, 1, -4)
+    filterBox.Position = UDim2.new(0, 4, 0, 2)
+    filterBox.BackgroundTransparency = 1
+    filterBox.Font = Enum.Font.SourceSans
+    filterBox.TextSize = 14
+    filterBox.TextColor3 = DEFAULT_COLORS.Text
+    filterBox.PlaceholderColor3 = DEFAULT_COLORS.TextDim
+    filterBox.PlaceholderText = "Filter properties..."
+    filterBox.ClearTextOnFocus = false
+    filterBox.Parent = filterBg
+    filterBox.ZIndex = 104
+    
+    filterBox.FocusLost:Connect(function()
+        self.PropertyFilter = filterBox.Text
+        self:RefreshProperties()
+    end)
+    
+    -- Properties Container (ScrollingFrame)
+    local container = Instance.new("ScrollingFrame")
+    container.Name = "PropertiesContainer"
+    container.Size = UDim2.new(1, 0, 1, -30)
+    container.Position = UDim2.new(0, 0, 0, 30)
+    container.BackgroundColor3 = DEFAULT_COLORS.Secondary
+    container.BorderSizePixel = 0
+    container.ScrollBarThickness = 8
+    container.ScrollBarImageColor3 = DEFAULT_COLORS.Tertiary
+    container.CanvasSize = UDim2.new(0, 0, 0, 0)
+    container.Parent = parent
+    container.ZIndex = 102
+    
+    self.PropertiesContainer = container
+end
+
+function Explorer:CreateStatusBar()
+    local statusBar = Instance.new("Frame")
+    statusBar.Name = "StatusBar"
+    statusBar.Size = UDim2.new(1, 0, 0, 30)
+    statusBar.Position = UDim2.new(0, 0, 1, -30)
+    statusBar.BackgroundColor3 = DEFAULT_COLORS.Secondary
+    statusBar.BorderSizePixel = 0
+    statusBar.Parent = self.Main
+    statusBar.ZIndex = 101
+    
+    local statusText = Instance.new("TextLabel")
+    statusText.Name = "StatusText"
+    statusText.Size = UDim2.new(1, -10, 1, 0)
+    statusText.Position = UDim2.new(0, 10, 0, 0)
+    statusText.BackgroundTransparency = 1
+    statusText.Font = Enum.Font.SourceSans
+    statusText.TextSize = 14
+    statusText.TextColor3 = DEFAULT_COLORS.TextDim
+    statusText.TextXAlignment = Enum.TextXAlignment.Left
+    statusText.Text = "Ready"
+    statusText.Parent = statusBar
+    statusText.ZIndex = 102
+    
+    self.StatusText = statusText
+end
+
+function Explorer:CreateContextMenu()
+    self.ContextMenu = Instance.new("Frame")
+    self.ContextMenu.Name = randomString()
+    self.ContextMenu.Size = UDim2.new(0, 200, 0, 0)
+    self.ContextMenu.BackgroundColor3 = DEFAULT_COLORS.Secondary
+    self.ContextMenu.BorderSizePixel = 0
+    self.ContextMenu.Visible = false
+    self.ContextMenu.ZIndex = 200
+    self.ContextMenu.Parent = self.Main
+    
+    local listLayout = Instance.new("UIListLayout")
+    listLayout.Parent = self.ContextMenu
+    listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+end
+
+function Explorer:ShowContextMenu(inst, x, y)
+    -- Clear old items
+    for _, child in ipairs(self.ContextMenu:GetChildren()) do
+        if child:IsA("TextButton") then
+            child:Destroy()
+        end
+    end
+    
+    local items = {
+        {Name = "Copy Path", Callback = function() toClipboard(getHierarchy(inst)) end},
+        {Name = "Copy Name", Callback = function() toClipboard(inst.Name) end},
+        {Name = "Copy Class", Callback = function() toClipboard(inst.ClassName) end},
+        {Name = "Select", Callback = function() self.SelectedInstance = inst self:RefreshProperties() end},
+        {Name = "View Script", Callback = function() self:ViewScript(inst) end, Condition = inst:IsA("ModuleScript") or inst:IsA("LocalScript") or inst:IsA("Script")},
+        {Name = "Edit Properties", Callback = function() self:ShowPropertyEditor(inst) end},
+        {Name = "Clone", Callback = function() local clone = inst:Clone() clone.Parent = inst.Parent end},
+        {Name = "Destroy", Callback = function() inst:Destroy() self:RefreshTree() end},
+        {Name = "Bookmark", Callback = function() self:ToggleBookmark(inst) end},
+        {Name = "Watch", Callback = function() self:ToggleWatch(inst) end},
+        {Name = "Find References", Callback = function() self:FindReferences(inst) end},
+    }
+    
+    local yPos = 0
+    for _, item in ipairs(items) do
+        if item.Condition == nil or item.Condition then
+            local btn = Instance.new("TextButton")
+            btn.Size = UDim2.new(1, 0, 0, 25)
+            btn.Position = UDim2.new(0, 0, 0, yPos)
+            btn.BackgroundColor3 = DEFAULT_COLORS.Secondary
+            btn.Text = item.Name
+            btn.TextColor3 = DEFAULT_COLORS.Text
+            btn.Font = Enum.Font.SourceSans
+            btn.TextSize = 14
+            btn.TextXAlignment = Enum.TextXAlignment.Left
+            btn.Parent = self.ContextMenu
+            btn.ZIndex = 201
+            btn.LayoutOrder = yPos
+            
+            btn.MouseEnter:Connect(function()
+                btn.BackgroundColor3 = DEFAULT_COLORS.Tertiary
+            end)
+            
+            btn.MouseLeave:Connect(function()
+                btn.BackgroundColor3 = DEFAULT_COLORS.Secondary
+            end)
+            
+            btn.MouseButton1Click:Connect(function()
+                item.Callback()
+                self.ContextMenu.Visible = false
+            end)
+            
+            yPos = yPos + 25
+        end
+    end
+    
+    self.ContextMenu.Size = UDim2.new(0, 200, 0, yPos)
+    self.ContextMenu.Position = UDim2.new(0, x, 0, y)
+    self.ContextMenu.Visible = true
+end
+
+-- Navigation Methods
+function Explorer:NavigateTo(inst)
+    if not inst then return end
+    
+    -- Add to history
+    if self.HistoryIndex < #self.History then
+        for i = #self.History, self.HistoryIndex + 1, -1 do
+            table.remove(self.History, i)
+        end
+    end
+    
+    table.insert(self.History, {
+        Instance = self.CurrentInstance,
+        Expanded = self.ExpandedNodes
+    })
+    self.HistoryIndex = #self.History
+    
+    self.CurrentInstance = inst
+    self:RefreshTree()
+    self:UpdateStatus("Navigated to " .. getHierarchy(inst))
+end
+
+function Explorer:GoBack()
+    if self.HistoryIndex > 0 then
+        local state = self.History[self.HistoryIndex]
+        self.CurrentInstance = state.Instance
+        self.ExpandedNodes = state.Expanded
+        self.HistoryIndex = self.HistoryIndex - 1
+        self:RefreshTree()
+    end
+end
+
+function Explorer:GoForward()
+    if self.HistoryIndex < #self.History - 1 then
+        self.HistoryIndex = self.HistoryIndex + 1
+        local state = self.History[self.HistoryIndex + 1]
+        self.CurrentInstance = state.Instance
+        self.ExpandedNodes = state.Expanded
+        self:RefreshTree()
+    end
+end
+
+-- Tree Methods
+function Explorer:BuildTree(parent, inst, depth)
+    if not inst then return end
+    
+    depth = depth or 0
+    local yPos = #self.TreeContainer:GetChildren() * 24
+    
+    -- Check filter
+    if self.FilterText ~= "" then
+        local match = false
+        if self.FilterMode == "Name" and inst.Name:lower():find(self.FilterText:lower()) then
+            match = true
+        elseif self.FilterMode == "Class" and inst.ClassName:lower():find(self.FilterText:lower()) then
+            match = true
+        end
+        if not match then return end
+    end
+    
+    local frame = Instance.new("Frame")
+    frame.Name = "Node_" .. inst:GetDebugId()
+    frame.Size = UDim2.new(1, 0, 0, 24)
+    frame.Position = UDim2.new(0, 0, 0, yPos)
+    frame.BackgroundTransparency = 1
+    frame.Parent = self.TreeContainer
+    frame.ZIndex = 103
+    
+    -- Indent
+    local indent = Instance.new("Frame")
+    indent.Size = UDim2.new(0, depth * 16, 1, 0)
+    indent.BackgroundTransparency = 1
+    indent.Parent = frame
+    indent.ZIndex = 104
+    
+    -- Expand/Collapse button (if has children)
+    if #inst:GetChildren() > 0 then
+        local expandBtn = Instance.new("TextButton")
+        expandBtn.Size = UDim2.new(0, 20, 1, 0)
+        expandBtn.Position = UDim2.new(0, depth * 16, 0, 0)
+        expandBtn.BackgroundTransparency = 1
+        expandBtn.Text = self.ExpandedNodes[inst] and "▼" or "▶"
+        expandBtn.TextColor3 = DEFAULT_COLORS.Text
+        expandBtn.Font = Enum.Font.SourceSans
+        expandBtn.TextSize = 14
+        expandBtn.Parent = frame
+        expandBtn.ZIndex = 105
+        
+        expandBtn.MouseButton1Click:Connect(function()
+            self.ExpandedNodes[inst] = not self.ExpandedNodes[inst]
+            self:RefreshTree()
+        end)
+    end
+    
+    -- Icon based on class
+    local icon = Instance.new("TextLabel")
+    icon.Size = UDim2.new(0, 20, 1, 0)
+    icon.Position = UDim2.new(0, depth * 16 + 20, 0, 0)
+    icon.BackgroundTransparency = 1
+    icon.Text = self:GetClassIcon(inst.ClassName)
+    icon.TextColor3 = self:GetClassColor(inst.ClassName)
+    icon.Font = Enum.Font.Code
+    icon.TextSize = 14
+    icon.Parent = frame
+    icon.ZIndex = 105
+    
+    -- Instance name
+    local nameLabel = Instance.new("TextButton")
+    nameLabel.Size = UDim2.new(1, -(depth * 16 + 50), 1, 0)
+    nameLabel.Position = UDim2.new(0, depth * 16 + 40, 0, 0)
+    nameLabel.BackgroundTransparency = 1
+    nameLabel.Text = inst.Name .. " : " .. inst.ClassName
+    nameLabel.TextColor3 = inst == self.SelectedInstance and DEFAULT_COLORS.Accent or DEFAULT_COLORS.Text
+    nameLabel.Font = Enum.Font.SourceSans
+    nameLabel.TextSize = 14
+    nameLabel.TextXAlignment = Enum.TextXAlignment.Left
+    nameLabel.Parent = frame
+    nameLabel.ZIndex = 105
+    
+    nameLabel.MouseButton1Click:Connect(function()
+        self.SelectedInstance = inst
+        self:RefreshProperties()
+    end)
+    
+    nameLabel.MouseButton2Click:Connect(function()
+        self:ShowContextMenu(inst, MOUSE.X, MOUSE.Y)
+    end)
+    
+    nameLabel.MouseEnter:Connect(function()
+        nameLabel.BackgroundColor3 = DEFAULT_COLORS.Tertiary
+    end)
+    
+    nameLabel.MouseLeave:Connect(function()
+        nameLabel.BackgroundTransparency = 1
+    end)
+    
+    -- Bookmark indicator
+    if self.Bookmarks[inst] then
+        local bookmark = Instance.new("TextLabel")
+        bookmark.Size = UDim2.new(0, 20, 1, 0)
+        bookmark.Position = UDim2.new(1, -25, 0, 0)
+        bookmark.BackgroundTransparency = 1
+        bookmark.Text = "★"
+        bookmark.TextColor3 = DEFAULT_COLORS.Warning
+        bookmark.Font = Enum.Font.SourceSans
+        bookmark.TextSize = 14
+        bookmark.Parent = frame
+        bookmark.ZIndex = 105
+    end
+    
+    -- Children
+    if self.ExpandedNodes[inst] then
+        local children = inst:GetChildren()
+        if self.SortMode == "Name" then
+            table.sort(children, function(a, b) return a.Name < b.Name end)
+        elseif self.SortMode == "Class" then
+            table.sort(children, function(a, b) return a.ClassName < b.ClassName end)
+        end
+        
+        for _, child in ipairs(children) do
+            self:BuildTree(child, depth + 1)
+        end
+    end
+end
+
+function Explorer:RefreshTree()
+    -- Clear container
+    for _, child in ipairs(self.TreeContainer:GetChildren()) do
+        if child:IsA("Frame") then
+            child:Destroy()
+        end
+    end
+    
+    -- Rebuild tree
+    self:BuildTree(self.CurrentInstance, 0)
+    
+    -- Update canvas size
+    local contentHeight = #self.TreeContainer:GetChildren() * 24
+    self.TreeContainer.CanvasSize = UDim2.new(0, 0, 0, contentHeight)
+end
+
+-- Properties Methods
+function Explorer:RefreshProperties()
+    if not self.SelectedInstance then return end
+    
+    -- Clear container
+    for _, child in ipairs(self.PropertiesContainer:GetChildren()) do
+        if child:IsA("Frame") then
+            child:Destroy()
+        end
+    end
+    
+    local inst = self.SelectedInstance
+    local props = {}
+    
+    -- Get properties
+    for _, prop in ipairs(inst:GetProperties()) do
+        table.insert(props, prop)
+    end
+    
+    -- Get hidden properties if available
+    if gethiddenproperty then
+        local success, hidden = pcall(function()
+            return getproperties(inst) or {}
+        end)
+        if success then
+            for name, _ in pairs(hidden) do
+                if not table.find(props, name) then
+                    table.insert(props, name)
+                end
+            end
+        end
+    end
+    
+    -- Sort properties
+    table.sort(props)
+    
+    local yPos = 0
+    
+    for _, propName in ipairs(props) do
+        -- Apply filter
+        if self.PropertyFilter ~= "" and not propName:lower():find(self.PropertyFilter:lower()) then
+            continue
+        end
+        
+        local value = nil
+        local isHidden = false
+        
+        -- Try to get property value
+        local success, result = pcall(function()
+            return inst[propName]
+        end)
+        
+        if not success then
+            -- Try hidden property
+            if gethiddenproperty then
+                success, result = pcall(gethiddenproperty, inst, propName)
+                isHidden = success
+            end
+        end
+        
+        if success then
+            value = result
+        else
+            value = "<error>"
+        end
+        
+        local propFrame = self:CreatePropertyRow(inst, propName, value, isHidden, yPos)
+        propFrame.Parent = self.PropertiesContainer
+        
+        yPos = yPos + 30
+    end
+    
+    self.PropertiesContainer.CanvasSize = UDim2.new(0, 0, 0, yPos)
+end
+
+function Explorer:CreatePropertyRow(inst, propName, value, isHidden, yPos)
+    local frame = Instance.new("Frame")
+    frame.Name = "Prop_" .. propName
+    frame.Size = UDim2.new(1, 0, 0, 30)
+    frame.Position = UDim2.new(0, 0, 0, yPos)
+    frame.BackgroundColor3 = yPos % 60 == 0 and DEFAULT_COLORS.Secondary or DEFAULT_COLORS.Background
+    frame.Parent = nil
+    frame.ZIndex = 103
+    
+    -- Property name
+    local nameLabel = Instance.new("TextLabel")
+    nameLabel.Size = UDim2.new(0.4, -5, 1, 0)
+    nameLabel.Position = UDim2.new(0, 5, 0, 0)
+    nameLabel.BackgroundTransparency = 1
+    nameLabel.Font = Enum.Font.SourceSans
+    nameLabel.TextSize = 14
+    nameLabel.TextColor3 = isHidden and DEFAULT_COLORS.Warning or DEFAULT_COLORS.Text
+    nameLabel.TextXAlignment = Enum.TextXAlignment.Left
+    nameLabel.Text = propName
+    nameLabel.Parent = frame
+    nameLabel.ZIndex = 104
+    
+    -- Value editor
+    local valueBox = Instance.new("TextBox")
+    valueBox.Size = UDim2.new(0.6, -10, 1, -6)
+    valueBox.Position = UDim2.new(0.4, 5, 0, 3)
+    valueBox.BackgroundColor3 = DEFAULT_COLORS.Tertiary
+    valueBox.Font = Enum.Font.SourceSans
+    valueBox.TextSize = 14
+    valueBox.TextColor3 = DEFAULT_COLORS.Text
+    valueBox.Text = formatValue(value)
+    valueBox.ClearTextOnFocus = false
+    valueBox.Parent = frame
+    valueBox.ZIndex = 104
+    
+    -- Watch indicator
+    if self.Watching[inst] and self.Watching[inst][propName] then
+        local watchIcon = Instance.new("TextLabel")
+        watchIcon.Size = UDim2.new(0, 20, 1, 0)
+        watchIcon.Position = UDim2.new(1, -25, 0, 0)
+        watchIcon.BackgroundTransparency = 1
+        watchIcon.Text = "👁"
+        watchIcon.TextColor3 = DEFAULT_COLORS.Success
+        watchIcon.Font = Enum.Font.SourceSans
+        watchIcon.TextSize = 14
+        watchIcon.Parent = frame
+        watchIcon.ZIndex = 105
+    end
+    
+    -- Save on focus lost
+    valueBox.FocusLost:Connect(function(enterPressed)
+        if enterPressed then
+            local newValue = self:ParseValue(valueBox.Text, value)
+            if newValue ~= nil then
+                local success, err = pcall(function()
+                    inst[propName] = newValue
+                end)
+                
+                if not success then
+                    -- Try hidden property
+                    if sethiddenproperty then
+                        success, err = pcall(sethiddenproperty, inst, propName, newValue)
+                    end
+                end
+                
+                if success then
+                    valueBox.Text = formatValue(inst[propName])
+                    self:UpdateStatus("Property updated")
+                else
+                    valueBox.Text = formatValue(value)
+                    self:UpdateStatus("Failed to update: " .. tostring(err), true)
+                end
+            else
+                valueBox.Text = formatValue(value)
+            end
+        end
+    end)
+    
+    -- Right-click menu for property
+    valueBox.MouseButton2Click:Connect(function()
+        local menu = Instance.new("Frame")
+        menu.Size = UDim2.new(0, 150, 0, 0)
+        menu.BackgroundColor3 = DEFAULT_COLORS.Secondary
+        menu.Parent = self.Main
+        menu.ZIndex = 200
+        
+        local items = {
+            {Name = "Copy Value", Callback = function() toClipboard(tostring(value)) end},
+            {Name = "Watch Property", Callback = function() self:ToggleWatchProperty(inst, propName) end},
+            {Name = "Reset to Default", Callback = function() 
+                -- Would need default values
+            end},
+        }
+        
+        local yPos = 0
+        for _, item in ipairs(items) do
+            local btn = Instance.new("TextButton")
+            btn.Size = UDim2.new(1, 0, 0, 25)
+            btn.Position = UDim2.new(0, 0, 0, yPos)
+            btn.BackgroundColor3 = DEFAULT_COLORS.Secondary
+            btn.Text = item.Name
+            btn.TextColor3 = DEFAULT_COLORS.Text
+            btn.Font = Enum.Font.SourceSans
+            btn.TextSize = 14
+            btn.TextXAlignment = Enum.TextXAlignment.Left
+            btn.Parent = menu
+            btn.ZIndex = 201
+            
+            btn.MouseButton1Click:Connect(function()
+                item.Callback()
+                menu:Destroy()
+            end)
+            
+            yPos = yPos + 25
+        end
+        
+        menu.Size = UDim2.new(0, 150, 0, yPos)
+        menu.Position = UDim2.new(0, MOUSE.X, 0, MOUSE.Y)
+    end)
+    
+    return frame
+end
+
+function Explorer:ParseValue(str, current)
+    -- Try to parse as number
+    local num = tonumber(str)
+    if num then return num end
+    
+    -- Try boolean
+    if str:lower() == "true" then return true end
+    if str:lower() == "false" then return false end
+    
+    -- Try nil
+    if str:lower() == "nil" then return nil end
+    
+    -- Try Vector3
+    local x, y, z = str:match("Vector3%.new%(([%d%.%-]+), ([%d%.%-]+), ([%d%.%-]+)%)")
+    if x and y and z then
+        return Vector3.new(tonumber(x), tonumber(y), tonumber(z))
+    end
+    
+    -- Try Color3
+    local r, g, b = str:match("Color3%.new%(([%d%.]+), ([%d%.]+), ([%d%.]+)%)")
+    if r and g and b then
+        return Color3.new(tonumber(r), tonumber(g), tonumber(b))
+    end
+    
+    -- Try CFrame
+    if str:match("CFrame%.new") then
+        local success, result = pcall(loadstring("return " .. str))
+        if success then return result end
+    end
+    
+    -- Return as string
+    return str
+end
+
+-- Script Viewer
+function Explorer:ViewScript(script)
+    local viewer = Instance.new("Frame")
+    viewer.Name = randomString()
+    viewer.Size = UDim2.new(0, 600, 0, 400)
+    viewer.Position = UDim2.new(0.5, -300, 0.5, -200)
+    viewer.BackgroundColor3 = DEFAULT_COLORS.Background
+    viewer.BorderSizePixel = 0
+    viewer.ZIndex = 200
+    viewer.Parent = self.Main
+    
+    -- Title bar
+    local titleBar = Instance.new("Frame")
+    titleBar.Size = UDim2.new(1, 0, 0, 30)
+    titleBar.BackgroundColor3 = DEFAULT_COLORS.Secondary
+    titleBar.Parent = viewer
+    titleBar.ZIndex = 201
+    
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -40, 1, 0)
+    title.Position = UDim2.new(0, 10, 0, 0)
+    title.BackgroundTransparency = 1
+    title.Font = Enum.Font.SourceSansBold
+    title.TextSize = 16
+    title.TextColor3 = DEFAULT_COLORS.Text
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Text = script.Name .. " (" .. script.ClassName .. ")"
+    title.Parent = titleBar
+    title.ZIndex = 202
+    
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Size = UDim2.new(0, 30, 0, 30)
+    closeBtn.Position = UDim2.new(1, -30, 0, 0)
+    closeBtn.BackgroundColor3 = DEFAULT_COLORS.Error
+    closeBtn.Text = "X"
+    closeBtn.TextColor3 = DEFAULT_COLORS.Text
+    closeBtn.Font = Enum.Font.SourceSansBold
+    closeBtn.TextSize = 18
+    closeBtn.Parent = titleBar
+    closeBtn.ZIndex = 202
+    
+    closeBtn.MouseButton1Click:Connect(function()
+        viewer:Destroy()
+    end)
+    
+    -- Source code box
+    local sourceBox = Instance.new("ScrollingFrame")
+    sourceBox.Size = UDim2.new(1, -20, 1, -40)
+    sourceBox.Position = UDim2.new(0, 10, 0, 40)
+    sourceBox.BackgroundColor3 = DEFAULT_COLORS.Secondary
+    sourceBox.BorderSizePixel = 0
+    sourceBox.Parent = viewer
+    sourceBox.ZIndex = 201
+    
+    local sourceText = Instance.new("TextLabel")
+    sourceText.Size = UDim2.new(1, -20, 1, -20)
+    sourceText.Position = UDim2.new(0, 10, 0, 10)
+    sourceText.BackgroundTransparency = 1
+    sourceText.Font = Enum.Font.Code
+    sourceText.TextSize = 14
+    sourceText.TextColor3 = DEFAULT_COLORS.Text
+    sourceText.TextXAlignment = Enum.TextXAlignment.Left
+    sourceText.TextYAlignment = Enum.TextYAlignment.Top
+    sourceText.TextWrapped = true
+    sourceText.Text = script.Source or "-- No source available"
+    sourceText.Parent = sourceBox
+    sourceText.ZIndex = 202
+    
+    sourceBox.CanvasSize = UDim2.new(0, 0, 0, sourceText.TextBounds.Y + 20)
+end
+
+-- Property Editor Dialog
+function Explorer:ShowPropertyEditor(inst)
+    local editor = Instance.new("Frame")
+    editor.Name = randomString()
+    editor.Size = UDim2.new(0, 400, 0, 300)
+    editor.Position = UDim2.new(0.5, -200, 0.5, -150)
+    editor.BackgroundColor3 = DEFAULT_COLORS.Background
+    editor.BorderSizePixel = 0
+    editor.ZIndex = 200
+    editor.Parent = self.Main
+    
+    -- Title bar
+    local titleBar = Instance.new("Frame")
+    titleBar.Size = UDim2.new(1, 0, 0, 30)
+    titleBar.BackgroundColor3 = DEFAULT_COLORS.Secondary
+    titleBar.Parent = editor
+    titleBar.ZIndex = 201
+    
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -40, 1, 0)
+    title.Position = UDim2.new(0, 10, 0, 0)
+    title.BackgroundTransparency = 1
+    title.Font = Enum.Font.SourceSansBold
+    title.TextSize = 16
+    title.TextColor3 = DEFAULT_COLORS.Text
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Text = "Edit " .. inst.Name
+    title.Parent = titleBar
+    title.ZIndex = 202
+    
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Size = UDim2.new(0, 30, 0, 30)
+    closeBtn.Position = UDim2.new(1, -30, 0, 0)
+    closeBtn.BackgroundColor3 = DEFAULT_COLORS.Error
+    closeBtn.Text = "X"
+    closeBtn.TextColor3 = DEFAULT_COLORS.Text
+    closeBtn.Font = Enum.Font.SourceSansBold
+    closeBtn.TextSize = 18
+    closeBtn.Parent = titleBar
+    closeBtn.ZIndex = 202
+    
+    closeBtn.MouseButton1Click:Connect(function()
+        editor:Destroy()
+    end)
+    
+    -- Property list
+    local list = Instance.new("ScrollingFrame")
+    list.Size = UDim2.new(1, -20, 1, -80)
+    list.Position = UDim2.new(0, 10, 0, 40)
+    list.BackgroundColor3 = DEFAULT_COLORS.Secondary
+    list.BorderSizePixel = 0
+    list.Parent = editor
+    list.ZIndex = 201
+    
+    local yPos = 0
+    for _, propName in ipairs(inst:GetProperties()) do
+        local value = inst[propName]
+        
+        local row = Instance.new("Frame")
+        row.Size = UDim2.new(1, -10, 0, 25)
+        row.Position = UDim2.new(0, 5, 0, yPos)
+        row.BackgroundTransparency = 1
+        row.Parent = list
+        row.ZIndex = 202
+        
+        local nameLabel = Instance.new("TextLabel")
+        nameLabel.Size = UDim2.new(0.4, -5, 1, 0)
+        nameLabel.BackgroundTransparency = 1
+        nameLabel.Font = Enum.Font.SourceSans
+        nameLabel.TextSize = 14
+        nameLabel.TextColor3 = DEFAULT_COLORS.Text
+        nameLabel.TextXAlignment = Enum.TextXAlignment.Left
+        nameLabel.Text = propName
+        nameLabel.Parent = row
+        nameLabel.ZIndex = 203
+        
+        local valueBox = Instance.new("TextBox")
+        valueBox.Size = UDim2.new(0.6, -5, 1, -4)
+        valueBox.Position = UDim2.new(0.4, 0, 0, 2)
+        valueBox.BackgroundColor3 = DEFAULT_COLORS.Tertiary
+        valueBox.Font = Enum.Font.SourceSans
+        valueBox.TextSize = 14
+        valueBox.TextColor3 = DEFAULT_COLORS.Text
+        valueBox.Text = formatValue(value)
+        valueBox.ClearTextOnFocus = false
+        valueBox.Parent = row
+        valueBox.ZIndex = 203
+        
+        yPos = yPos + 30
+    end
+    
+    list.CanvasSize = UDim2.new(0, 0, 0, yPos)
+    
+    -- Save button
+    local saveBtn = Instance.new("TextButton")
+    saveBtn.Size = UDim2.new(0, 100, 0, 30)
+    saveBtn.Position = UDim2.new(0.5, -50, 1, -40)
+    saveBtn.BackgroundColor3 = DEFAULT_COLORS.Success
+    saveBtn.Text = "Save"
+    saveBtn.TextColor3 = DEFAULT_COLORS.Text
+    saveBtn.Font = Enum.Font.SourceSansBold
+    saveBtn.TextSize = 16
+    saveBtn.Parent = editor
+    saveBtn.ZIndex = 202
+    
+    saveBtn.MouseButton1Click:Connect(function()
+        editor:Destroy()
+    end)
+end
+
+-- Find References
+function Explorer:FindReferences(inst)
+    local results = {}
+    local searchName = inst.Name
+    
+    local function search(obj)
+        if obj ~= inst then
+            -- Check properties
+            for _, propName in ipairs(obj:GetProperties()) do
+                local success, value = pcall(function()
+                    return obj[propName]
+                end)
+                
+                if success and value == inst then
+                    table.insert(results, {
+                        Instance = obj,
+                        Property = propName,
+                        Path = getHierarchy(obj)
+                    })
+                end
+            end
+            
+            -- Check children
+            for _, child in ipairs(obj:GetChildren()) do
+                search(child)
+            end
+        end
+    end
+    
+    search(game)
+    
+    -- Show results
+    local resultsFrame = Instance.new("Frame")
+    resultsFrame.Name = randomString()
+    resultsFrame.Size = UDim2.new(0, 400, 0, 300)
+    resultsFrame.Position = UDim2.new(0.5, -200, 0.5, -150)
+    resultsFrame.BackgroundColor3 = DEFAULT_COLORS.Background
+    resultsFrame.BorderSizePixel = 0
+    resultsFrame.ZIndex = 200
+    resultsFrame.Parent = self.Main
+    
+    -- Title bar
+    local titleBar = Instance.new("Frame")
+    titleBar.Size = UDim2.new(1, 0, 0, 30)
+    titleBar.BackgroundColor3 = DEFAULT_COLORS.Secondary
+    titleBar.Parent = resultsFrame
+    titleBar.ZIndex = 201
+    
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -40, 1, 0)
+    title.Position = UDim2.new(0, 10, 0, 0)
+    title.BackgroundTransparency = 1
+    title.Font = Enum.Font.SourceSansBold
+    title.TextSize = 16
+    title.TextColor3 = DEFAULT_COLORS.Text
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Text = "References to " .. inst.Name
+    title.Parent = titleBar
+    title.ZIndex = 202
+    
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Size = UDim2.new(0, 30, 0, 30)
+    closeBtn.Position = UDim2.new(1, -30, 0, 0)
+    closeBtn.BackgroundColor3 = DEFAULT_COLORS.Error
+    closeBtn.Text = "X"
+    closeBtn.TextColor3 = DEFAULT_COLORS.Text
+    closeBtn.Font = Enum.Font.SourceSansBold
+    closeBtn.TextSize = 18
+    closeBtn.Parent = titleBar
+    closeBtn.ZIndex = 202
+    
+    closeBtn.MouseButton1Click:Connect(function()
+        resultsFrame:Destroy()
+    end)
+    
+    -- Results list
+    local list = Instance.new("ScrollingFrame")
+    list.Size = UDim2.new(1, -20, 1, -40)
+    list.Position = UDim2.new(0, 10, 0, 40)
+    list.BackgroundColor3 = DEFAULT_COLORS.Secondary
+    list.BorderSizePixel = 0
+    list.Parent = resultsFrame
+    list.ZIndex = 201
+    
+    if #results == 0 then
+        local noResults = Instance.new("TextLabel")
+        noResults.Size = UDim2.new(1, 0, 1, 0)
+        noResults.BackgroundTransparency = 1
+        noResults.Font = Enum.Font.SourceSans
+        noResults.TextSize = 16
+        noResults.TextColor3 = DEFAULT_COLORS.TextDim
+        noResults.Text = "No references found"
+        noResults.Parent = list
+        noResults.ZIndex = 202
+    else
+        local yPos = 0
+        for _, result in ipairs(results) do
+            local row = Instance.new("TextButton")
+            row.Size = UDim2.new(1, -10, 0, 25)
+            row.Position = UDim2.new(0, 5, 0, yPos)
+            row.BackgroundColor3 = DEFAULT_COLORS.Tertiary
+            row.Text = ""
+            row.Parent = list
+            row.ZIndex = 202
+            
+            local text = Instance.new("TextLabel")
+            text.Size = UDim2.new(1, -10, 1, 0)
+            text.Position = UDim2.new(0, 5, 0, 0)
+            text.BackgroundTransparency = 1
+            text.Font = Enum.Font.SourceSans
+            text.TextSize = 14
+            text.TextColor3 = DEFAULT_COLORS.Text
+            text.TextXAlignment = Enum.TextXAlignment.Left
+            text.Text = result.Path .. " [" .. result.Property .. "]"
+            text.Parent = row
+            text.ZIndex = 203
+            
+            row.MouseButton1Click:Connect(function()
+                self.SelectedInstance = result.Instance
+                self:RefreshProperties()
+                resultsFrame:Destroy()
+            end)
+            
+            yPos = yPos + 26
+        end
+        list.CanvasSize = UDim2.new(0, 0, 0, yPos)
+    end
+end
+
+-- Watch Methods
+function Explorer:ToggleWatchProperty(inst, propName)
+    self.Watching[inst] = self.Watching[inst] or {}
+    self.Watching[inst][propName] = not self.Watching[inst][propName]
+    self:RefreshProperties()
+    
+    if self.Watching[inst][propName] then
+        self:StartWatching(inst, propName)
+    end
+end
+
+function Explorer:StartWatching(inst, propName)
+    task.spawn(function()
+        local lastValue = inst[propName]
+        
+        while self.Watching[inst] and self.Watching[inst][propName] do
+            task.wait(0.1)
+            
+            local newValue = inst[propName]
+            if newValue ~= lastValue then
+                self:UpdateStatus(string.format("Property changed: %s.%s = %s", 
+                    inst.Name, propName, formatValue(newValue)))
+                lastValue = newValue
+                self:RefreshProperties()
+            end
+        end
+    end)
+end
+
+-- Bookmark Methods
+function Explorer:ToggleBookmark(inst)
+    if self.Bookmarks[inst] then
+        self.Bookmarks[inst] = nil
+        self:UpdateStatus("Bookmark removed")
+    else
+        self.Bookmarks[inst] = true
+        self:UpdateStatus("Bookmark added")
+    end
+    self:RefreshTree()
+end
+
+-- Utility Methods
+function Explorer:GetClassIcon(className)
+    local icons = {
+        Script = "📜",
+        LocalScript = "📜",
+        ModuleScript = "📦",
+        Part = "🧱",
+        MeshPart = "📐",
+        Model = "🏗️",
+        Folder = "📁",
+        Tool = "🔧",
+        HopperBin = "🧰",
+        Humanoid = "🧍",
+        Animation = "🎬",
+        Sound = "🔊",
+        Camera = "📷",
+        Lighting = "💡",
+        Terrain = "⛰️",
+        Decal = "🖼️",
+        Texture = "🎨",
+        BillboardGui = "📋",
+        SurfaceGui = "🖥️",
+        Frame = "⬜",
+        TextLabel = "📝",
+        TextButton = "🔘",
+        ImageLabel = "🖼️",
+        ImageButton = "🖼️",
+        ViewportFrame = "🎯",
+        VideoFrame = "📺",
+    }
+    return icons[className] or "📄"
+end
+
+function Explorer:GetClassColor(className)
+    local colors = {
+        Script = Color3.fromRGB(255, 200, 100),
+        LocalScript = Color3.fromRGB(255, 200, 100),
+        ModuleScript = Color3.fromRGB(200, 255, 100),
+        Part = Color3.fromRGB(150, 150, 150),
+        Model = Color3.fromRGB(200, 150, 100),
+        Folder = Color3.fromRGB(200, 200, 200),
+        Tool = Color3.fromRGB(255, 150, 100),
+        Humanoid = Color3.fromRGB(255, 200, 200),
+        Animation = Color3.fromRGB(255, 100, 255),
+        Sound = Color3.fromRGB(100, 200, 255),
+        Camera = Color3.fromRGB(100, 255, 100),
+        Lighting = Color3.fromRGB(255, 255, 100),
+    }
+    return colors[className] or DEFAULT_COLORS.Text
+end
+
+function Explorer:UpdateStatus(text, isError)
+    self.StatusText.Text = text
+    self.StatusText.TextColor3 = isError and DEFAULT_COLORS.Error or DEFAULT_COLORS.TextDim
+    
+    -- Clear after 5 seconds
+    task.delay(5, function()
+        if self.StatusText.Text == text then
+            self.StatusText.Text = "Ready"
+            self.StatusText.TextColor3 = DEFAULT_COLORS.TextDim
+        end
+    end)
+end
+
+-- Find Dialog
+function Explorer:ShowFindDialog()
+    local dialog = Instance.new("Frame")
+    dialog.Name = randomString()
+    dialog.Size = UDim2.new(0, 300, 0, 200)
+    dialog.Position = UDim2.new(0.5, -150, 0.5, -100)
+    dialog.BackgroundColor3 = DEFAULT_COLORS.Background
+    dialog.BorderSizePixel = 0
+    dialog.ZIndex = 200
+    dialog.Parent = self.Main
+    
+    -- Title
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, 0, 0, 30)
+    title.BackgroundColor3 = DEFAULT_COLORS.Secondary
+    title.Font = Enum.Font.SourceSansBold
+    title.TextSize = 16
+    title.TextColor3 = DEFAULT_COLORS.Text
+    title.Text = "Find Instance"
+    title.Parent = dialog
+    title.ZIndex = 201
+    
+    -- Search input
+    local searchBox = Instance.new("TextBox")
+    searchBox.Size = UDim2.new(1, -20, 0, 30)
+    searchBox.Position = UDim2.new(0, 10, 0, 40)
+    searchBox.BackgroundColor3 = DEFAULT_COLORS.Tertiary
+    searchBox.Font = Enum.Font.SourceSans
+    searchBox.TextSize = 14
+    searchBox.TextColor3 = DEFAULT_COLORS.Text
+    searchBox.PlaceholderColor3 = DEFAULT_COLORS.TextDim
+    searchBox.PlaceholderText = "Enter instance name or path"
+    searchBox.ClearTextOnFocus = false
+    searchBox.Parent = dialog
+    searchBox.ZIndex = 201
+    
+    -- Search button
+    local searchBtn = Instance.new("TextButton")
+    searchBtn.Size = UDim2.new(1, -20, 0, 30)
+    searchBtn.Position = UDim2.new(0, 10, 0, 80)
+    searchBtn.BackgroundColor3 = DEFAULT_COLORS.Accent
+    searchBtn.Font = Enum.Font.SourceSansBold
+    searchBtn.TextSize = 14
+    searchBtn.TextColor3 = DEFAULT_COLORS.Text
+    searchBtn.Text = "Search"
+    searchBtn.Parent = dialog
+    searchBtn.ZIndex = 201
+    
+    -- Cancel button
+    local cancelBtn = Instance.new("TextButton")
+    cancelBtn.Size = UDim2.new(1, -20, 0, 30)
+    cancelBtn.Position = UDim2.new(0, 10, 0, 120)
+    cancelBtn.BackgroundColor3 = DEFAULT_COLORS.Error
+    cancelBtn.Font = Enum.Font.SourceSansBold
+    cancelBtn.TextSize = 14
+    cancelBtn.TextColor3 = DEFAULT_COLORS.Text
+    cancelBtn.Text = "Cancel"
+    cancelBtn.Parent = dialog
+    cancelBtn.ZIndex = 201
+    
+    searchBtn.MouseButton1Click:Connect(function()
+        local path = searchBox.Text
+        local inst = getInstanceFromPath(path)
+        
+        if inst then
+            self:NavigateTo(inst)
+            dialog:Destroy()
+        else
+            self:UpdateStatus("Instance not found: " .. path, true)
+        end
+    end)
+    
+    cancelBtn.MouseButton1Click:Connect(function()
+        dialog:Destroy()
+    end)
+end
+
+-- Settings Dialog
+function Explorer:ShowSettings()
+    local dialog = Instance.new("Frame")
+    dialog.Name = randomString()
+    dialog.Size = UDim2.new(0, 300, 0, 250)
+    dialog.Position = UDim2.new(0.5, -150, 0.5, -125)
+    dialog.BackgroundColor3 = DEFAULT_COLORS.Background
+    dialog.BorderSizePixel = 0
+    dialog.ZIndex = 200
+    dialog.Parent = self.Main
+    
+    -- Title
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, 0, 0, 30)
+    title.BackgroundColor3 = DEFAULT_COLORS.Secondary
+    title.Font = Enum.Font.SourceSansBold
+    title.TextSize = 16
+    title.TextColor3 = DEFAULT_COLORS.Text
+    title.Text = "Explorer Settings"
+    title.Parent = dialog
+    title.ZIndex = 201
+    
+    -- Filter mode
+    local filterLabel = Instance.new("TextLabel")
+    filterLabel.Size = UDim2.new(0, 100, 0, 25)
+    filterLabel.Position = UDim2.new(0, 10, 0, 40)
+    filterLabel.BackgroundTransparency = 1
+    filterLabel.Font = Enum.Font.SourceSans
+    filterLabel.TextSize = 14
+    filterLabel.TextColor3 = DEFAULT_COLORS.Text
+    filterLabel.TextXAlignment = Enum.TextXAlignment.Left
+    filterLabel.Text = "Filter Mode:"
+    filterLabel.Parent = dialog
+    filterLabel.ZIndex = 201
+    
+    local filterDropdown = Instance.new("TextButton")
+    filterDropdown.Size = UDim2.new(0, 150, 0, 25)
+    filterDropdown.Position = UDim2.new(0, 120, 0, 40)
+    filterDropdown.BackgroundColor3 = DEFAULT_COLORS.Tertiary
+    filterDropdown.Font = Enum.Font.SourceSans
+    filterDropdown.TextSize = 14
+    filterDropdown.TextColor3 = DEFAULT_COLORS.Text
+    filterDropdown.Text = self.FilterMode
+    filterDropdown.Parent = dialog
+    filterDropdown.ZIndex = 201
+    
+    -- View mode
+    local viewLabel = Instance.new("TextLabel")
+    viewLabel.Size = UDim2.new(0, 100, 0, 25)
+    viewLabel.Position = UDim2.new(0, 10, 0, 75)
+    viewLabel.BackgroundTransparency = 1
+    viewLabel.Font = Enum.Font.SourceSans
+    viewLabel.TextSize = 14
+    viewLabel.TextColor3 = DEFAULT_COLORS.Text
+    viewLabel.TextXAlignment = Enum.TextXAlignment.Left
+    viewLabel.Text = "View Mode:"
+    viewLabel.Parent = dialog
+    viewLabel.ZIndex = 201
+    
+    local viewDropdown = Instance.new("TextButton")
+    viewDropdown.Size = UDim2.new(0, 150, 0, 25)
+    viewDropdown.Position = UDim2.new(0, 120, 0, 75)
+    viewDropdown.BackgroundColor3 = DEFAULT_COLORS.Tertiary
+    viewDropdown.Font = Enum.Font.SourceSans
+    viewDropdown.TextSize = 14
+    viewDropdown.TextColor3 = DEFAULT_COLORS.Text
+    viewDropdown.Text = self.ViewMode
+    viewDropdown.Parent = dialog
+    viewDropdown.ZIndex = 201
+    
+    -- Sort mode
+    local sortLabel = Instance.new("TextLabel")
+    sortLabel.Size = UDim2.new(0, 100, 0, 25)
+    sortLabel.Position = UDim2.new(0, 10, 0, 110)
+    sortLabel.BackgroundTransparency = 1
+    sortLabel.Font = Enum.Font.SourceSans
+    sortLabel.TextSize = 14
+    sortLabel.TextColor3 = DEFAULT_COLORS.Text
+    sortLabel.TextXAlignment = Enum.TextXAlignment.Left
+    sortLabel.Text = "Sort Mode:"
+    sortLabel.Parent = dialog
+    sortLabel.ZIndex = 201
+    
+    local sortDropdown = Instance.new("TextButton")
+    sortDropdown.Size = UDim2.new(0, 150, 0, 25)
+    sortDropdown.Position = UDim2.new(0, 120, 0, 110)
+    sortDropdown.BackgroundColor3 = DEFAULT_COLORS.Tertiary
+    sortDropdown.Font = Enum.Font.SourceSans
+    sortDropdown.TextSize = 14
+    sortDropdown.TextColor3 = DEFAULT_COLORS.Text
+    sortDropdown.Text = self.SortMode
+    sortDropdown.Parent = dialog
+    sortDropdown.ZIndex = 201
+    
+    -- Close button
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.Size = UDim2.new(1, -20, 0, 30)
+    closeBtn.Position = UDim2.new(0, 10, 1, -40)
+    closeBtn.BackgroundColor3 = DEFAULT_COLORS.Success
+    closeBtn.Font = Enum.Font.SourceSansBold
+    closeBtn.TextSize = 14
+    closeBtn.TextColor3 = DEFAULT_COLORS.Text
+    closeBtn.Text = "Close"
+    closeBtn.Parent = dialog
+    closeBtn.ZIndex = 201
+    
+    -- Dropdown menus
+    local function createDropdown(button, options, callback)
+        local dropdown = Instance.new("Frame")
+        dropdown.Size = UDim2.new(0, button.AbsoluteSize.X, 0, #options * 25)
+        dropdown.Position = UDim2.new(0, button.AbsolutePosition.X, 0, button.AbsolutePosition.Y + button.AbsoluteSize.Y)
+        dropdown.BackgroundColor3 = DEFAULT_COLORS.Secondary
+        dropdown.BorderSizePixel = 0
+        dropdown.ZIndex = 202
+        dropdown.Parent = self.Main
+        
+        local yPos = 0
+        for _, option in ipairs(options) do
+            local optBtn = Instance.new("TextButton")
+            optBtn.Size = UDim2.new(1, 0, 0, 25)
+            optBtn.Position = UDim2.new(0, 0, 0, yPos)
+            optBtn.BackgroundColor3 = DEFAULT_COLORS.Secondary
+            optBtn.Text = option
+            optBtn.TextColor3 = DEFAULT_COLORS.Text
+            optBtn.Font = Enum.Font.SourceSans
+            optBtn.TextSize = 14
+            optBtn.Parent = dropdown
+            optBtn.ZIndex = 203
+            
+            optBtn.MouseEnter:Connect(function()
+                optBtn.BackgroundColor3 = DEFAULT_COLORS.Tertiary
+            end)
+            
+            optBtn.MouseLeave:Connect(function()
+                optBtn.BackgroundColor3 = DEFAULT_COLORS.Secondary
+            end)
+            
+            optBtn.MouseButton1Click:Connect(function()
+                callback(option)
+                button.Text = option
+                dropdown:Destroy()
+            end)
+            
+            yPos = yPos + 25
+        end
+        
+        -- Close dropdown when clicking outside
+        local function closeOnClick(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 then
+                local pos = Vector2.new(input.Position.X, input.Position.Y)
+                local absPos = dropdown.AbsolutePosition
+                local absSize = dropdown.AbsoluteSize
+                
+                if pos.X < absPos.X or pos.X > absPos.X + absSize.X or
+                   pos.Y < absPos.Y or pos.Y > absPos.Y + absSize.Y then
+                    dropdown:Destroy()
+                    UserInputService.InputBegan:Connect(closeOnClick)
+                end
+            end
+        end
+        
+        task.spawn(function()
+            task.wait()
+            UserInputService.InputBegan:Connect(closeOnClick)
+        end)
+    end
+    
+    filterDropdown.MouseButton1Click:Connect(function()
+        createDropdown(filterDropdown, {"Name", "Class", "Property"}, function(option)
+            self.FilterMode = option
+            self:RefreshTree()
+        end)
+    end)
+    
+    viewDropdown.MouseButton1Click:Connect(function()
+        createDropdown(viewDropdown, {"Tree", "Flat"}, function(option)
+            self.ViewMode = option
+            self:RefreshTree()
+        end)
+    end)
+    
+    sortDropdown.MouseButton1Click:Connect(function()
+        createDropdown(sortDropdown, {"Name", "Class", "Path"}, function(option)
+            self.SortMode = option
+            self:RefreshTree()
+        end)
+    end)
+    
+    closeBtn.MouseButton1Click:Connect(function()
+        dialog:Destroy()
+    end)
+end
+
+-- Public Methods
+function Explorer:Show()
+    self.Visible = true
+    self.Main.Visible = true
+    self:RefreshTree()
+    self:UpdateStatus("Explorer opened")
+end
+
+function Explorer:Hide()
+    self.Visible = false
+    self.Main.Visible = false
+end
+
+function Explorer:Toggle()
+    if self.Visible then
+        self:Hide()
+    else
+        self:Show()
+    end
+end
+
+-- Create and return explorer instance
+local explorer = Explorer.new()
+
+-- Add to parent
+local function getParent()
+    if gethui then
+        return gethui()
+    elseif syn and syn.protect_gui then
+        local gui = Instance.new("ScreenGui")
+        syn.protect_gui(gui)
+        gui.Parent = CoreGui
+        return gui
+    else
+        local gui = Instance.new("ScreenGui")
+        gui.Parent = CoreGui
+        return gui
+    end
+end
+
+explorer.Main.Parent = getParent()
+
+-- Return the explorer for external use
+return explorer
